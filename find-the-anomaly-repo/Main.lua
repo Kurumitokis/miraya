@@ -1863,14 +1863,14 @@ local function analyzePassengerGroup(rigs, seats, tmpl, seenRigKeys)
             end
         end
 
-        local nearestSeat, nearestDist = nil, 2.2
-        if root and root:IsA("BasePart") then
+        local nearestSeat, nearestDist = nil, 1.35
+        if root and root:IsA("BasePart") and idleKind ~= "Pole" then
             for _, s in ipairs(seats) do
                 local dx = root.Position.X - s.Position.X
                 local dz = root.Position.Z - s.Position.Z
                 local xz = math.sqrt(dx * dx + dz * dz)
                 local dy = root.Position.Y - s.Position.Y
-                if xz < nearestDist and dy > -1.0 and dy < 4.0 then
+                if xz < nearestDist and dy > -0.8 and dy < 3.0 then
                     nearestDist = xz
                     nearestSeat = s
                 end
@@ -2082,14 +2082,9 @@ local function analyzePassengerGroup(rigs, seats, tmpl, seenRigKeys)
                     break
                 end
 
-                local tfDiffPos = medMotorTfMag[mName] and math.abs(motor.Transform.Position.Magnitude - medMotorTfMag[mName]) or 0
-                local tfRef = consensusTf[mName]
-                local tfDiffAng = tfRef and cframeAngleDeg(motor.Transform, tfRef) or 0
-                if tfDiffPos > 0.55 or tfDiffAng > 95 then
-                    detectedId = mapMotor6DAnomaly(mName, tfDiffPos, tfDiffAng)
-                    detectedReason = string.format("Motor %s pose offset=%.2f ang=%.0f°", mName, tfDiffPos, tfDiffAng)
-                    break
-                end
+                -- NOTE: Do NOT compare Motor6D.Transform globally across different Idle_* poses
+                -- (Idle_Pole, Idle_HeadInHands, Idle_SleepL, etc. naturally have very different poses).
+                -- Animated anomalies are detected via Animator:GetPlayingAnimationTracks() (ACT_ANIM_TO_CODEX).
             end
         end
 
@@ -2116,15 +2111,16 @@ local function analyzePassengerGroup(rigs, seats, tmpl, seenRigKeys)
             end
         end
 
-        -- 10. Extreme HeadTurn / CeilingBend on VisualHead
+        -- 10. Extreme HeadTurn / CeilingBend on VisualHead (avoid false positive on normal Idle_Ceiling)
         if not detectedId and prof.VisualHead and prof.Torso and prof.Torso.CFrame.UpVector.Y > 0.65 then
             local hLook = prof.VisualHead.CFrame.LookVector
+            local hUp = prof.VisualHead.CFrame.UpVector
             local tLook = prof.Torso.CFrame.LookVector
             local dot = hLook:Dot(tLook)
-            if hLook.Y > 0.88 then
+            if (hUp.Y < 0.05 and hLook.Y > 0.35) or (hLook.Y > 0.88 and dot < -0.1) then
                 detectedId = "CeilingBend"
-                detectedReason = string.format("Head pitch up=%.2f", hLook.Y)
-            elseif dot < -0.35 then
+                detectedReason = string.format("Head bent backwards (upY=%.2f dot=%.2f)", hUp.Y, dot)
+            elseif dot < -0.45 and prof.IdleKind ~= "Sleep" then
                 detectedId = "HeadTurn"
                 detectedReason = string.format("Head twisted backwards (dot=%.2f)", dot)
             end
@@ -2513,9 +2509,41 @@ local function dumpRunsDebug()
 
     local runs = Workspace:FindFirstChild("Runs")
     table.insert(lines, "")
+    table.insert(lines, "=== Live Passengers Summary ===")
+    if runs then
+        for _, d in ipairs(runs:GetDescendants()) do
+            if #lines >= 260 then
+                break
+            end
+            if d:IsA("Model") and isPassengerRig(d) then
+                local anims = {}
+                local hum = d:FindFirstChildOfClass("Humanoid")
+                local animator = hum and hum:FindFirstChildOfClass("Animator")
+                if animator then
+                    local okT, tracks = pcall(animator.GetPlayingAnimationTracks, animator)
+                    if okT and type(tracks) == "table" then
+                        for _, tr in ipairs(tracks) do
+                            local aid = tr.Animation and extractAnimNumericId(tr.Animation.AnimationId) or "?"
+                            local aname = tr.Animation and tr.Animation.Name or tr.Name
+                            table.insert(anims, string.format("%s(%s)", tostring(aname), tostring(aid)))
+                        end
+                    end
+                end
+                table.insert(lines, string.format(
+                    "- %s | Idle=%s | Anims=[%s]%s",
+                    d:GetFullName(),
+                    tostring(d:GetAttribute("Idle")),
+                    table.concat(anims, ", "),
+                    formatAttrsAndTags(d)
+                ))
+            end
+        end
+    end
+
+    table.insert(lines, "")
     table.insert(lines, "=== workspace.Runs Tree (max depth 5) ===")
     if runs then
-        appendTreeLines(lines, runs, 0, 5, 320)
+        appendTreeLines(lines, runs, 0, 5, 360)
     else
         table.insert(lines, "(workspace.Runs not found)")
     end
