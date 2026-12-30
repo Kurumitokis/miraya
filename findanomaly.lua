@@ -170,9 +170,50 @@ local function diffStats(beforeSnap, afterSnap)
 end
 
 -- ============================================================================
--- 4. HỆ THỐNG PHÁT SÁNG NHÂN VẬT KÍCH HOẠT (HIGHLIGHTER)
+-- 4. HỆ THỐNG PHÁT SÁNG MỤC TIÊU ANOMALY (KHÔNG BAO GỒM NGƯỜI CHƠI)
 -- ============================================================================
 local ActiveHighlights = {} -- [Model] = { Highlight = Highlight, Billboard = BillboardGui, ExpiresAt = number }
+
+local function isPlayerCharacter(model)
+    if not model then return false end
+    if Players:GetPlayerFromCharacter(model) ~= nil then
+        return true
+    end
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr.Character and (model == plr.Character or model:IsDescendantOf(plr.Character)) then
+            return true
+        end
+    end
+    return false
+end
+
+local function isAnomalyModel(model, targetName)
+    if not model or not model:IsA("Model") then return false end
+    if isPlayerCharacter(model) then return false end
+
+    local low = string.lower(model.Name)
+    if targetName ~= "" and (low == targetName or string.find(low, targetName, 1, true)) then
+        return true
+    end
+
+    if model:GetAttribute("Anomaly") ~= nil or model:GetAttribute("IsAnomaly") == true then
+        return true
+    end
+
+    for _, tag in ipairs(CollectionService:GetTags(model)) do
+        if string.find(string.lower(tag), "anomaly", 1, true) then
+            return true
+        end
+    end
+
+    for _, kw in ipairs(CONFIG.AnomalyKeywords or {}) do
+        if string.find(low, kw, 1, true) then
+            return true
+        end
+    end
+
+    return false
+end
 
 local function clearHighlightForModel(model)
     local entry = ActiveHighlights[model]
@@ -202,7 +243,8 @@ local function resolveColorByCategory(category)
 end
 
 local function attachGlowToModel(model, labelText, category)
-    if not CONFIG.EnableHighlight or not model or not model:IsA("Model") then return false end
+    if not CONFIG.EnableHighlight or isPlayerCharacter(model) then return false end
+    if not model or not model:IsA("Model") then return false end
     if not model.PrimaryPart and not model:FindFirstChildWhichIsA("BasePart", true) then
         return false
     end
@@ -211,7 +253,7 @@ local function attachGlowToModel(model, labelText, category)
 
     local color = resolveColorByCategory(category)
     local hl = Instance.new("Highlight")
-    hl.Name = "FTA_TriggerGlow"
+    hl.Name = "FTA_AnomalyGlow"
     hl.Adornee = model
     hl.FillColor = color
     hl.OutlineColor = Color3.new(1, 1, 1)
@@ -224,9 +266,9 @@ local function attachGlowToModel(model, labelText, category)
     local bb
     if adorneePart then
         bb = Instance.new("BillboardGui")
-        bb.Name = "FTA_TriggerTag"
+        bb.Name = "FTA_AnomalyTag"
         bb.Adornee = adorneePart
-        bb.Size = UDim2.new(0, 180, 0, 28)
+        bb.Size = UDim2.new(0, 190, 0, 28)
         bb.StudsOffset = Vector3.new(0, 3.2, 0)
         bb.AlwaysOnTop = true
         bb.Parent = model
@@ -238,12 +280,10 @@ local function attachGlowToModel(model, labelText, category)
         txt.TextColor3 = color
         txt.Font = Enum.Font.GothamBold
         txt.TextSize = 12
-        txt.Text = string.format("[TRIGGER] %s", labelText or model.Name)
+        txt.Text = string.format("[ANOMALY] %s", labelText or model.Name)
         txt.Parent = bb
 
-        local corner = Instance.new("UICorner")
-        corner.CornerRadius = UDim.new(0, 6)
-        corner.Parent = txt
+        Instance.new("UICorner", txt).CornerRadius = UDim.new(0, 6)
     end
 
     local expiresAt = os.clock() + CONFIG.HighlightTTL
@@ -253,7 +293,6 @@ local function attachGlowToModel(model, labelText, category)
         ExpiresAt = expiresAt,
     }
 
-    -- Giới hạn số lượng highlight hoạt động cùng lúc
     local count = 0
     local oldestModel, oldestExp = nil, math.huge
     for m, info in pairs(ActiveHighlights) do
@@ -277,34 +316,29 @@ local function attachGlowToModel(model, labelText, category)
     return true
 end
 
-local function findMatchingCharacterModels(parsed)
-    local matches = {}
-    local targetName = string.lower(trim(parsed.AnomalyName or parsed.TargetPlayer or ""))
+local function findMatchingAnomalyModels(parsed)
+    -- Chỉ phát sáng anomaly khi có tín hiệu anomaly hoặc tên anomaly rõ ràng; bỏ qua MISS_WRONG_TARGET
+    if parsed.Category == "MISS_WRONG_TARGET" then
+        return {}
+    end
 
-    -- 1. Khớp theo tên người chơi trong Players
-    if parsed.TargetPlayer and parsed.TargetPlayer ~= "" then
-        local p = Players:FindFirstChild(parsed.TargetPlayer)
-        if p and p.Character then
-            table.insert(matches, p.Character)
+    local targetName = string.lower(trim(parsed.AnomalyName or ""))
+    local matches, seen = {}, {}
+
+    -- 1. Ưu tiên các candidate đã quét từ Workspace
+    for _, cand in ipairs(Telemetry.WorldCandidates) do
+        local inst = Workspace:FindFirstChild(cand.Name, true)
+        if inst and inst:IsA("Model") and not seen[inst] and isAnomalyModel(inst, targetName) then
+            seen[inst] = true
+            table.insert(matches, inst)
         end
     end
 
-    -- 2. Quét Workspace tìm Model khớp tên hoặc attribute/tag
+    -- 2. Quét bổ sung trong Workspace
     for _, inst in ipairs(Workspace:GetDescendants()) do
-        if inst:IsA("Model") then
-            local low = string.lower(inst.Name)
-            local isHumanoid = inst:FindFirstChildOfClass("Humanoid") ~= nil
-            if targetName ~= "" and (low == targetName or string.find(low, targetName, 1, true)) then
-                table.insert(matches, inst)
-            elseif parsed.Category == "HIT_DISCOVERY" and (
-                string.find(low, "anomaly", 1, true)
-                or string.find(low, "twitcher", 1, true)
-                or inst:GetAttribute("Anomaly") ~= nil
-            ) then
-                if isHumanoid or inst:FindFirstChildWhichIsA("BasePart", true) then
-                    table.insert(matches, inst)
-                end
-            end
+        if inst:IsA("Model") and not seen[inst] and isAnomalyModel(inst, targetName) then
+            seen[inst] = true
+            table.insert(matches, inst)
         end
     end
 
@@ -314,9 +348,9 @@ end
 local function highlightTriggeredCharacters(parsed, sourceTag)
     if not CONFIG.EnableHighlight then return 0 end
 
-    local models = findMatchingCharacterModels(parsed)
+    local models = findMatchingAnomalyModels(parsed)
     local applied = 0
-    local label = parsed.AnomalyName or parsed.TargetPlayer or sourceTag or "Hint"
+    local label = parsed.AnomalyName or sourceTag or "Anomaly"
 
     for _, model in ipairs(models) do
         if attachGlowToModel(model, label, parsed.Category) then
@@ -331,16 +365,8 @@ local function highlightTriggeredCharacters(parsed, sourceTag)
         end
     end
 
-    -- Fallback: nếu không khớp tên cụ thể, phát sáng character của LocalPlayer ngắn gọn để báo hiệu hàm vừa kích hoạt
-    if applied == 0 and LocalPlayer and LocalPlayer.Character then
-        if attachGlowToModel(LocalPlayer.Character, "SELF:" .. label, parsed.Category) then
-            applied = 1
-        end
-    end
-
     return applied
 end
-
 -- ============================================================================
 -- 5. LÕI KÍCH HOẠT HINT (FIRESIGNAL + FALLBACK CONNECTIONS)
 -- ============================================================================
